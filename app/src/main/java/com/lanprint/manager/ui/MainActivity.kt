@@ -1,6 +1,7 @@
 package com.lanprint.manager.ui
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -25,8 +26,11 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -58,6 +62,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -68,6 +73,10 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
@@ -83,6 +92,7 @@ import com.lanprint.manager.data.PrintRecord
 import com.lanprint.manager.data.PrinterConfig
 import com.lanprint.manager.data.PrinterProbeState
 import com.lanprint.manager.data.PrinterStore
+import com.lanprint.manager.engine.PreviewMode
 import com.lanprint.manager.engine.PrintEngine
 import com.lanprint.manager.engine.PrintSource
 import com.lanprint.manager.engine.PrinterProbe
@@ -233,6 +243,10 @@ private fun MainScreen(
     var activePrintJob by remember { mutableStateOf<Job?>(null) }
 
     var previewSource by remember { mutableStateOf<PrintSource?>(null) }
+    var lastDocument by remember { mutableStateOf<PrintSource?>(null) }
+    var lastDocPageCount by remember { mutableIntStateOf(0) }
+    var lastDocThumb by remember { mutableStateOf<Bitmap?>(null) }
+    var loadingLastDoc by remember { mutableStateOf(false) }
     var showTextDialog by remember { mutableStateOf(false) }
     var showScanDialog by remember { mutableStateOf(false) }
     var showNewPrinterDialog by remember { mutableStateOf(false) }
@@ -247,9 +261,44 @@ private fun MainScreen(
     // Consume external VIEW / SEND share intent
     LaunchedEffect(incomingSource) {
         if (incomingSource != null) {
+            lastDocument = incomingSource
             previewSource = incomingSource
             selectedTab = 0
             onConsumeIncomingSource()
+        }
+    }
+
+    LaunchedEffect(lastDocument, defaultPrinter?.id, defaultPrinter?.defaultPaper, defaultPrinter?.ditherMode) {
+        val doc = lastDocument
+        if (doc == null) {
+            lastDocPageCount = 0
+            lastDocThumb?.recycle()
+            lastDocThumb = null
+            return@LaunchedEffect
+        }
+        loadingLastDoc = true
+        val paper = defaultPrinter?.defaultPaper ?: com.lanprint.manager.data.PaperSize.A4
+        val dither = defaultPrinter?.ditherMode ?: com.lanprint.manager.data.DitherMode.FLOYD_STEINBERG
+        lastDocPageCount = PrintEngine.getPageCount(context, doc, paper, landscape = false).coerceAtLeast(1)
+        val oldThumb = lastDocThumb
+        lastDocThumb = PrintEngine.renderPreview(
+            context = context,
+            source = doc,
+            pageIndex = 0,
+            options = PrintOptions(paperSize = paper, ditherMode = dither),
+            driver = defaultPrinter?.driver ?: com.lanprint.manager.data.DriverMode.PCL5E_RASTER,
+            previewMode = PreviewMode.LASER_MONO,
+            showMargins = false,
+            maxDimension = 320,
+        )
+        oldThumb?.recycle()
+        loadingLastDoc = false
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            lastDocThumb?.recycle()
+            lastDocThumb = null
         }
     }
 
@@ -267,7 +316,9 @@ private fun MainScreen(
     val pdfPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             val name = queryDisplayName(context, uri) ?: "PDF 文档"
-            previewSource = PrintSource.PdfUri(uri, name)
+            val doc = PrintSource.PdfUri(uri, name)
+            lastDocument = doc
+            previewSource = doc
         }
     }
 
@@ -278,7 +329,9 @@ private fun MainScreen(
             } else {
                 "多图打印 (${uris.size} 张)"
             }
-            previewSource = PrintSource.Images(uris, title)
+            val doc = PrintSource.Images(uris, title)
+            lastDocument = doc
+            previewSource = doc
         }
     }
 
@@ -516,6 +569,20 @@ private fun MainScreen(
                     printerCount = printers.size,
                     progress = printProgress,
                     testingPrinterId = testingPrinterId,
+                    lastDocument = lastDocument,
+                    lastDocPageCount = lastDocPageCount,
+                    lastDocThumb = lastDocThumb,
+                    loadingLastDoc = loadingLastDoc,
+                    onOpenLastDocPreview = {
+                        lastDocument?.let {
+                            haptics.confirm()
+                            previewSource = it
+                        }
+                    },
+                    onClearLastDoc = {
+                        haptics.tick()
+                        lastDocument = null
+                    },
                     onPickPdf = {
                         haptics.confirm()
                         pdfPicker.launch(arrayOf("application/pdf"))
@@ -655,7 +722,9 @@ private fun MainScreen(
             onDismiss = { showTextDialog = false },
             onContinue = { title, body ->
                 showTextDialog = false
-                previewSource = PrintSource.PlainText(body, title)
+                val doc = PrintSource.PlainText(body, title)
+                lastDocument = doc
+                previewSource = doc
             },
         )
     }
@@ -681,6 +750,12 @@ private fun PrintTab(
     printerCount: Int,
     progress: PrintProgress,
     testingPrinterId: String?,
+    lastDocument: PrintSource?,
+    lastDocPageCount: Int,
+    lastDocThumb: Bitmap?,
+    loadingLastDoc: Boolean,
+    onOpenLastDocPreview: () -> Unit,
+    onClearLastDoc: () -> Unit,
     onPickPdf: () -> Unit,
     onPickImages: () -> Unit,
     onOpenTextPrint: () -> Unit,
@@ -958,6 +1033,96 @@ private fun PrintTab(
             }
         }
 
+        // Loaded document quick preview & page count card
+        if (lastDocument != null) {
+            item {
+                Surface(
+                    color = cs.surfaceContainerLow,
+                    shape = RoundedCornerShape(26.dp),
+                    border = BorderStroke(1.dp, cs.primary.copy(alpha = 0.22f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Surface(
+                            color = Color.White,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, cs.outlineVariant.copy(alpha = 0.7f)),
+                            modifier = Modifier
+                                .width(64.dp)
+                                .height(88.dp),
+                        ) {
+                            Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                                val thumb = lastDocThumb
+                                if (thumb != null && !thumb.isRecycled) {
+                                    Image(
+                                        bitmap = thumb.asImageBitmap(),
+                                        contentDescription = "文档缩略图",
+                                        contentScale = ContentScale.Fit,
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                } else if (loadingLastDoc) {
+                                    ExpressiveLoadingIndicator(size = 20.dp, color = cs.primary)
+                                }
+                            }
+                        }
+                        Spacer(Modifier.width(14.dp))
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = "已加载文档",
+                                    fontSize = 11.sp,
+                                    color = cs.onSurfaceVariant,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Surface(color = cs.primaryContainer, shape = RoundedCornerShape(50)) {
+                                    Text(
+                                        text = if (loadingLastDoc) "统计中..." else "共 $lastDocPageCount 页",
+                                        color = cs.onPrimaryContainer,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                    )
+                                }
+                            }
+                            Text(
+                                text = lastDocument.title,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = cs.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = onOpenLastDocPreview,
+                                    shape = RoundedCornerShape(14.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Icon(AppIcons.Visibility, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(5.dp))
+                                    Text("预览效果 / 打印", fontSize = 12.sp)
+                                }
+                                OutlinedButton(
+                                    onClick = onClearLastDoc,
+                                    shape = RoundedCornerShape(14.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                ) {
+                                    Text("清除", fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Quick Print actions card
         item {
             Surface(
@@ -969,11 +1134,11 @@ private fun PrintTab(
                     modifier = Modifier.padding(18.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Text("选择文件打印", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = cs.onSurface)
+                    Text("选择文件预览与打印", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = cs.onSurface)
                     QuickPrintActionRow(
                         icon = AppIcons.Pdf,
                         title = "选择 PDF 文档",
-                        subtitle = "支持页码筛选、自动横纵适配、PCL 5e 光栅与 PDF 直打",
+                        subtitle = "实时显示文档页数、激光黑白预览、边距参考线与页码筛选",
                         onClick = onPickPdf,
                     )
                     QuickPrintActionRow(
