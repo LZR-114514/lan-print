@@ -1,0 +1,5 @@
+-dontobfuscate
+-keep class com.lanprint.manager.print.LanPrintService { *; }
+-keep class com.lanprint.manager.ui.MainActivity { *; }
+-dontwarn kotlin.jvm.internal.**
+-dontwarn kotlinx.coroutines.**
