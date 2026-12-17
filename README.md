@@ -29,7 +29,11 @@
 gradle assembleRelease
 ```
 
-Release 产物位于 `app/build/outputs/apk/release/app-release.apk`。
+Release 产物位于 `app/build/outputs/apk/release/app-release.apk`，仓库预构建包位于 [`release/LanPrint.apk`](./release/LanPrint.apk)。
+
+## 作者
+
+- **LZR_114514**
 
 ## 开源与使用协议
 
@@ -38,4 +42,4 @@ Release 产物位于 `app/build/outputs/apk/release/app-release.apk`。
 - **允许**：个人学习、研究、实验、自用、修改源代码以及面向非商业目的的二次开发与分发（分发时需保留本协议与声明）。
 - **禁止**：任何形式的商业使用、商业分发、企业内部商业生产环境部署或以营利为目的的二次打包与售卖。
 
-> Required Notice: LanPrint (Vibe Code Project) — Licensed under PolyForm Noncommercial License 1.0.0.
+> Required Notice: LanPrint by LZR_114514 (Vibe Code Project) — Licensed under PolyForm Noncommercial License 1.0.0.

@@ -6,6 +6,7 @@ local.properties
 .idea/
 .kotlin/
 *.apk
+!release/LanPrint.apk
 IMG_*.jpg
 IMG_*.jpeg
 IMG_*.png

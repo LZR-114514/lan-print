@@ -248,6 +248,7 @@ private fun MainScreen(
     var lastDocThumb by remember { mutableStateOf<Bitmap?>(null) }
     var loadingLastDoc by remember { mutableStateOf(false) }
     var showTextDialog by remember { mutableStateOf(false) }
+    var showAboutDialog by remember { mutableStateOf(false) }
     var showScanDialog by remember { mutableStateOf(false) }
     var showNewPrinterDialog by remember { mutableStateOf(false) }
     var editingPrinter by remember { mutableStateOf<PrinterConfig?>(null) }
@@ -670,6 +671,10 @@ private fun MainScreen(
                         haptics.confirm()
                         onOpenSystemPrintSettings()
                     },
+                    onOpenAbout = {
+                        haptics.confirm()
+                        showAboutDialog = true
+                    },
                 )
             }
         }
@@ -727,6 +732,12 @@ private fun MainScreen(
                 lastDocument = doc
                 previewSource = doc
             },
+        )
+    }
+
+    if (showAboutDialog) {
+        AboutDialog(
+            onDismiss = { showAboutDialog = false },
         )
     }
 
@@ -1484,6 +1495,7 @@ private fun SettingsTab(
     dynamicColor: Boolean,
     onDynamicColorChange: (Boolean) -> Unit,
     onOpenSystemPrintSettings: () -> Unit,
+    onOpenAbout: () -> Unit,
 ) {
     val context = LocalContext.current
     val haptics = rememberMochiHaptics()
@@ -1582,12 +1594,56 @@ private fun SettingsTab(
                 Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("通用驱动说明（HP LaserJet Pro M202n 推荐）", color = cs.onSurface, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                     Text(
-                        text = "• 默认组合：TCP 9100 (Raw JetDirect) + 通用 PCL 5e/5c 光栅 + 300 DPI\n" +
+                        text = "• 默认组合：TCP 9100 (Raw JetDirect) + 通用 PCL 5e/5c 光栅（45° 激光聚簇网屏）+ 300 DPI\n" +
                             "• 高清文档：可在预览或打印机配置中切换至 600 DPI，采用 512px 分条带流式渲染与 PackBits 压缩，避免内存溢出\n" +
-                            "• 备用引擎：同时支持 PDF 直打（PJL 封装）、PostScript Level 2 与 PWG 光栅（IPP 631 / LPD 515）",
+                            "• 备用引擎：同时支持 PostScript 8-bit 灰度（硬件挂网）、PDF 直打（PJL 封装）与 PWG 光栅（IPP 631 / LPD 515）",
                         color = cs.onSurfaceVariant,
                         fontSize = 12.sp,
                         lineHeight = 19.sp,
+                    )
+                }
+            }
+        }
+
+        item {
+            Surface(
+                onClick = onOpenAbout,
+                color = cs.surfaceContainerLow,
+                shape = RoundedCornerShape(26.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier.padding(18.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .background(cs.primaryContainer, RoundedCornerShape(14.dp)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            AppIcons.Info,
+                            contentDescription = null,
+                            tint = cs.onPrimaryContainer,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
+                    Spacer(Modifier.width(14.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("关于本软件", color = cs.onSurface, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = "作者 LZR_114514 · PolyForm Noncommercial 1.0.0 · Vibe Code 声明",
+                            color = cs.onSurfaceVariant,
+                            fontSize = 12.sp,
+                        )
+                    }
+                    Icon(
+                        AppIcons.ChevronRight,
+                        contentDescription = null,
+                        tint = cs.onSurfaceVariant,
+                        modifier = Modifier.size(22.dp),
                     )
                 }
             }
