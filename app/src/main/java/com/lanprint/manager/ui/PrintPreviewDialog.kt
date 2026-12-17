@@ -91,7 +91,7 @@ fun PrintPreviewDialog(
     var copies by remember { mutableIntStateOf(1) }
     var landscape by remember { mutableStateOf(false) }
     var dpi by remember { mutableIntStateOf(selectedPrinter?.dpi ?: 300) }
-    var ditherMode by remember { mutableStateOf(selectedPrinter?.ditherMode ?: DitherMode.FLOYD_STEINBERG) }
+    var ditherMode by remember { mutableStateOf(selectedPrinter?.ditherMode ?: DitherMode.CLUSTERED_HALFTONE) }
     var pageRange by remember { mutableStateOf("") }
 
     var previewMode by remember { mutableStateOf(PreviewMode.LASER_MONO) }
@@ -105,6 +105,11 @@ fun PrintPreviewDialog(
     var loadingPreview by remember { mutableStateOf(true) }
 
     val activeDriver = selectedPrinter?.driver ?: DriverMode.PCL5E_RASTER
+
+    // Auto-match initial paper orientation to document natural orientation (e.g. wide image -> landscape)
+    LaunchedEffect(source) {
+        landscape = PrintEngine.suggestLandscape(context, source)
+    }
 
     // Recalculate document page count whenever source, paper size, or orientation changes
     LaunchedEffect(source, paperSize, landscape) {
@@ -386,14 +391,16 @@ fun PrintPreviewDialog(
                             }
 
                             val effectHint = if (previewMode == PreviewMode.LASER_MONO) {
-                                val modeDesc = if (activeDriver == DriverMode.PWG_RASTER) {
-                                    "8-bit PWG 灰度"
-                                } else {
-                                    ditherMode.label
+                                val modeDesc = when {
+                                    activeDriver == DriverMode.PWG_RASTER -> "8-bit PWG 灰度（打印机硬件挂网）"
+                                    activeDriver == DriverMode.PDF_DIRECT -> "PDF 原生渲染（打印机硬件挂网）"
+                                    activeDriver == DriverMode.POSTSCRIPT_L2 && ditherMode != DitherMode.THRESHOLD ->
+                                        "PostScript 8-bit 灰度（硬件挂网）"
+                                    else -> ditherMode.label
                                 }
-                                "效果模拟：$modeDesc · ${paperSize.id} ${if (landscape) "横向" else "纵向"} · $dpi DPI（虚线为可打印区）"
+                                "所见即所得：$modeDesc · ${paperSize.id} ${if (landscape) "横向" else "纵向"} · $dpi DPI（与实纸同向）"
                             } else {
-                                "原貌视图：${paperSize.id} ${if (landscape) "横向" else "纵向"}（HP M202n 实际出纸为黑白激光）"
+                                "原貌视图：${paperSize.id} ${if (landscape) "横向" else "纵向"}（实际出纸将严格按此方向黑白打印）"
                             }
                             Text(
                                 text = effectHint,
@@ -593,16 +600,13 @@ fun PrintPreviewDialog(
                             onClick = { haptics.tick(); dpi = 600 },
                             label = { Text("600 DPI", fontSize = 12.sp) },
                         )
-                        FilterChip(
-                            selected = ditherMode == DitherMode.FLOYD_STEINBERG,
-                            onClick = { haptics.tick(); ditherMode = DitherMode.FLOYD_STEINBERG },
-                            label = { Text("抖动灰度", fontSize = 12.sp) },
-                        )
-                        FilterChip(
-                            selected = ditherMode == DitherMode.THRESHOLD,
-                            onClick = { haptics.tick(); ditherMode = DitherMode.THRESHOLD },
-                            label = { Text("锐利黑白", fontSize = 12.sp) },
-                        )
+                        DitherMode.entries.forEach { m ->
+                            FilterChip(
+                                selected = ditherMode == m,
+                                onClick = { haptics.tick(); ditherMode = m },
+                                label = { Text(m.shortLabel, fontSize = 12.sp) },
+                            )
+                        }
                     }
                 }
 

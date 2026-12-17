@@ -5,3 +5,7 @@ local.properties
 *.iml
 .idea/
 .kotlin/
+*.apk
+IMG_*.jpg
+IMG_*.jpeg
+IMG_*.png

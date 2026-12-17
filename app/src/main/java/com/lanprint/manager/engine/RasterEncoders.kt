@@ -7,7 +7,11 @@ import com.lanprint.manager.data.PaperSize
 import java.io.ByteArrayOutputStream
 import java.io.OutputStream
 import java.util.Locale
+import kotlin.math.cos
 import kotlin.math.min
+import kotlin.math.pow
+import kotlin.math.roundToInt
+import kotlin.math.sin
 
 /**
  * Pure-Kotlin lossless PackBits (TIFF Method 2 / PostScript RunLengthDecode) and
@@ -22,7 +26,6 @@ object PackBits {
         out.reset()
         var i = 0
         while (i < len) {
-            // Check for run of >= 3 identical bytes (or >= 2 at end / between runs)
             var runLen = 1
             while (i + runLen < len && runLen < 128 && src[i + runLen] == src[i]) {
                 runLen++
@@ -35,7 +38,6 @@ object PackBits {
                 val litStart = i
                 var litLen = 0
                 while (i < len && litLen < 128) {
-                    // Look ahead for a repeat run of >= 3 bytes
                     if (i + 2 < len && src[i] == src[i + 1] && src[i] == src[i + 2]) {
                         break
                     }
@@ -89,8 +91,80 @@ object PackBits {
 }
 
 /**
+ * Laser halftone lookup tables:
+ * 1) 45-degree dual-center clustered-dot screen (8x8 for 300 DPI / preview, 12x12 for 600 DPI)
+ *    matching monochrome HP LaserJet hardware screening (~53-71 LPI, zero worm artifacts,
+ *    stable toner fusion on OPC drum).
+ * 2) Laser dot-gain compensation LUTs so midtones and light skin tones do not print dark/muddy.
+ */
+object LaserHalftoneTables {
+    val clusteredScreen8: IntArray = build45DegClusteredScreen(8)
+    val clusteredScreen12: IntArray = build45DegClusteredScreen(12)
+
+    // Laser dot-gain compensation LUT for clustered-dot screen (gentle lift in highlights & midtones)
+    val clusteredGammaLut: IntArray = buildGammaLut(gamma = 0.78, blackFloor = 6, whiteCeil = 250)
+
+    // Stronger dot-gain compensation for 1-bit dispersed error diffusion (isolated dots gain more toner)
+    val dispersedGammaLut: IntArray = buildGammaLut(gamma = 0.66, blackFloor = 8, whiteCeil = 251)
+
+    // Subtle tone lift for 8-bit hardware-screened monochrome output preview/transfer
+    val grayscaleGammaLut: IntArray = buildGammaLut(gamma = 0.88, blackFloor = 0, whiteCeil = 255)
+
+    fun screenSizeForDpi(dpi: Int): Int = if (dpi >= 500) 12 else 8
+
+    fun screenForDpi(dpi: Int): IntArray = if (dpi >= 500) clusteredScreen12 else clusteredScreen8
+
+    /**
+     * Generates a rank-ordered 45-degree clustered-dot threshold matrix of size [n]x[n]
+     * using the classic dual-center cosine spot function:
+     *   spot(x, y) = 0.5 * (cos(2*pi*u) + cos(2*pi*v))
+     * where u = (x + y)/n, v = (x - y)/n.
+     *
+     * Ranks are uniformly mapped to 1..254 so:
+     * - pure white (255) always prints white (0 black dots)
+     * - pure black (0) always prints solid black (100% black dots)
+     * - gray tones grow smoothly as 45-degree clustered dots with strictly monotonic coverage.
+     */
+    private fun build45DegClusteredScreen(n: Int): IntArray {
+        val total = n * n
+        val scores = DoubleArray(total)
+        val twoPi = 2.0 * Math.PI
+        for (y in 0 until n) {
+            for (x in 0 until n) {
+                val u = (x + y + 0.5) / n.toDouble()
+                val v = (x - y + 0.5) / n.toDouble()
+                val spot = 0.5 * (cos(twoPi * u) + cos(twoPi * v))
+                // Tiny deterministic phase-ordered tie-breaker keeps dot growth circular & balanced
+                val tie = 1e-4 * sin(twoPi * (x * 0.37 + y * 0.71)) + 1e-6 * (y * n + x)
+                scores[y * n + x] = spot + tie
+            }
+        }
+        val order = (0 until total).sortedBy { scores[it] }
+        val table = IntArray(total)
+        for (rank in 0 until total) {
+            val threshold = ((rank + 0.5) * 254.0 / total).roundToInt().coerceIn(1, 254)
+            table[order[rank]] = threshold
+        }
+        return table
+    }
+
+    private fun buildGammaLut(gamma: Double, blackFloor: Int, whiteCeil: Int): IntArray {
+        return IntArray(256) { v ->
+            when {
+                v <= blackFloor -> 0
+                v >= whiteCeil -> 255
+                else -> {
+                    val norm = (v - blackFloor).toDouble() / (whiteCeil - blackFloor).toDouble()
+                    (norm.pow(gamma) * 255.0).roundToInt().coerceIn(0, 255)
+                }
+            }
+        }
+    }
+}
+
+/**
  * Stateful streaming 1-bit halftoner so large 600 DPI pages can be rendered in small horizontal
- * strips without losing Floyd-Steinberg error diffusion across strip boundaries.
+ * strips without losing error-diffusion state or halftone tile phase across strip boundaries.
  *
  * Output bit convention when [blackIsOne] == true (PCL 5e): 1 = black dot, 0 = white paper.
  * Output bit convention when [blackIsOne] == false (PostScript): 0 = black dot, 1 = white paper.
@@ -98,6 +172,7 @@ object PackBits {
 class StreamingHalftoner(
     val width: Int,
     private val mode: DitherMode,
+    private val dpi: Int = 300,
     private val blackIsOne: Boolean = true,
 ) {
     val rowBytes: Int = (width + 7) ushr 3
@@ -105,10 +180,14 @@ class StreamingHalftoner(
     private var currErr = IntArray(width + 2)
     private var nextErr = IntArray(width + 2)
     private val outRow = ByteArray(rowBytes)
+    private val screenSize = LaserHalftoneTables.screenSizeForDpi(dpi)
+    private val screen = LaserHalftoneTables.screenForDpi(dpi)
+    private var globalY = 0
 
     fun reset() {
         currErr.fill(0)
         nextErr.fill(0)
+        globalY = 0
     }
 
     /**
@@ -121,66 +200,112 @@ class StreamingHalftoner(
             strip.getPixels(pixelBuf, 0, w, 0, y, w, 1)
             outRow.fill(if (blackIsOne) 0 else 0xFF.toByte())
 
-            if (mode == DitherMode.THRESHOLD) {
-                for (x in 0 until w) {
-                    val px = pixelBuf[x]
-                    val r = (px ushr 16) and 0xFF
-                    val g = (px ushr 8) and 0xFF
-                    val b = px and 0xFF
-                    // Fast Rec.601 luminance (0..255)
-                    val lum = (77 * r + 150 * g + 29 * b) ushr 8
-                    val isBlack = lum < 176
-                    if (isBlack) {
-                        val byteIdx = x ushr 3
-                        val bitMask = 0x80 ushr (x and 7)
-                        if (blackIsOne) {
-                            outRow[byteIdx] = (outRow[byteIdx].toInt() or bitMask).toByte()
-                        } else {
-                            outRow[byteIdx] = (outRow[byteIdx].toInt() and bitMask.inv()).toByte()
+            when (mode) {
+                DitherMode.CLUSTERED_HALFTONE -> {
+                    val rowOff = (globalY % screenSize) * screenSize
+                    val lut = LaserHalftoneTables.clusteredGammaLut
+                    for (x in 0 until w) {
+                        val px = pixelBuf[x]
+                        val r = (px ushr 16) and 0xFF
+                        val g = (px ushr 8) and 0xFF
+                        val b = px and 0xFF
+                        val lum = lut[(77 * r + 150 * g + 29 * b) ushr 8]
+                        val thresh = screen[rowOff + (x % screenSize)]
+                        if (lum < thresh) {
+                            markBlack(x)
                         }
                     }
                 }
-            } else {
-                nextErr.fill(0)
-                for (x in 0 until w) {
-                    val px = pixelBuf[x]
-                    val r = (px ushr 16) and 0xFF
-                    val g = (px ushr 8) and 0xFF
-                    val b = px and 0xFF
-                    val lum = (77 * r + 150 * g + 29 * b) ushr 8
 
-                    // Keep pure white crisp to maximize blank-row & RLE compression
-                    if (lum >= 252 && currErr[x + 1] in -16..16) {
-                        continue
-                    }
-
-                    val adjusted = (lum + currErr[x + 1]).coerceIn(0, 255)
-                    val newVal = if (adjusted < 128) 0 else 255
-                    val err = adjusted - newVal
-
-                    if (newVal == 0) {
-                        val byteIdx = x ushr 3
-                        val bitMask = 0x80 ushr (x and 7)
-                        if (blackIsOne) {
-                            outRow[byteIdx] = (outRow[byteIdx].toInt() or bitMask).toByte()
-                        } else {
-                            outRow[byteIdx] = (outRow[byteIdx].toInt() and bitMask.inv()).toByte()
+                DitherMode.THRESHOLD -> {
+                    for (x in 0 until w) {
+                        val px = pixelBuf[x]
+                        val r = (px ushr 16) and 0xFF
+                        val g = (px ushr 8) and 0xFF
+                        val b = px and 0xFF
+                        val lum = (77 * r + 150 * g + 29 * b) ushr 8
+                        if (lum < 176) {
+                            markBlack(x)
                         }
                     }
-
-                    if (err != 0) {
-                        currErr[x + 2] += (err * 7) / 16
-                        nextErr[x] += (err * 3) / 16
-                        nextErr[x + 1] += (err * 5) / 16
-                        nextErr[x + 2] += err / 16
-                    }
                 }
-                val tmp = currErr
-                currErr = nextErr
-                nextErr = tmp
+
+                DitherMode.FLOYD_STEINBERG -> {
+                    // Serpentine Floyd-Steinberg with laser dot-gain compensation (eliminates directional worms)
+                    val lut = LaserHalftoneTables.dispersedGammaLut
+                    nextErr.fill(0)
+                    val leftToRight = (globalY and 1) == 0
+                    if (leftToRight) {
+                        for (x in 0 until w) {
+                            val px = pixelBuf[x]
+                            val r = (px ushr 16) and 0xFF
+                            val g = (px ushr 8) and 0xFF
+                            val b = px and 0xFF
+                            val lum = lut[(77 * r + 150 * g + 29 * b) ushr 8]
+                            if (lum == 255 && currErr[x + 1] >= -8) {
+                                continue
+                            }
+                            val adjusted = (lum + currErr[x + 1]).coerceIn(0, 255)
+                            val newVal = if (adjusted < 128) 0 else 255
+                            val err = adjusted - newVal
+                            if (newVal == 0) {
+                                markBlack(x)
+                            }
+                            if (err != 0) {
+                                val e7 = (err * 7) / 16
+                                val e3 = (err * 3) / 16
+                                val e5 = (err * 5) / 16
+                                currErr[x + 2] += e7
+                                nextErr[x] += e3
+                                nextErr[x + 1] += e5
+                                nextErr[x + 2] += err - e7 - e3 - e5
+                            }
+                        }
+                    } else {
+                        for (x in (w - 1) downTo 0) {
+                            val px = pixelBuf[x]
+                            val r = (px ushr 16) and 0xFF
+                            val g = (px ushr 8) and 0xFF
+                            val b = px and 0xFF
+                            val lum = lut[(77 * r + 150 * g + 29 * b) ushr 8]
+                            if (lum == 255 && currErr[x + 1] >= -8) {
+                                continue
+                            }
+                            val adjusted = (lum + currErr[x + 1]).coerceIn(0, 255)
+                            val newVal = if (adjusted < 128) 0 else 255
+                            val err = adjusted - newVal
+                            if (newVal == 0) {
+                                markBlack(x)
+                            }
+                            if (err != 0) {
+                                val e7 = (err * 7) / 16
+                                val e3 = (err * 3) / 16
+                                val e5 = (err * 5) / 16
+                                currErr[x] += e7
+                                nextErr[x + 2] += e3
+                                nextErr[x + 1] += e5
+                                nextErr[x] += err - e7 - e3 - e5
+                            }
+                        }
+                    }
+                    val tmp = currErr
+                    currErr = nextErr
+                    nextErr = tmp
+                }
             }
 
+            globalY++
             onRow(outRow, rowBytes)
+        }
+    }
+
+    private fun markBlack(x: Int) {
+        val byteIdx = x ushr 3
+        val bitMask = 0x80 ushr (x and 7)
+        if (blackIsOne) {
+            outRow[byteIdx] = (outRow[byteIdx].toInt() or bitMask).toByte()
+        } else {
+            outRow[byteIdx] = (outRow[byteIdx].toInt() and bitMask.inv()).toByte()
         }
     }
 }
@@ -226,7 +351,12 @@ class Pcl5JobEncoder(
     private val pclCopies: Int = 1,
 ) {
     val geometry: PageGeometry = PageGeometry.forPaper(paper, dpi)
-    private val halftoner = StreamingHalftoner(geometry.printableWidth, ditherMode, blackIsOne = true)
+    private val halftoner = StreamingHalftoner(
+        width = geometry.printableWidth,
+        mode = ditherMode,
+        dpi = dpi,
+        blackIsOne = true,
+    )
     private val packBuf = ByteArrayOutputStream(geometry.printableWidth / 4 + 64)
     private var pendingBlankRows = 0
     private var pageHadDots = false
@@ -321,7 +451,11 @@ class Pcl5JobEncoder(
 }
 
 /**
- * Streaming PostScript Level 2 monochrome image encoder (/ASCII85Decode + /RunLengthDecode).
+ * Streaming PostScript Level 2/3 encoder (/ASCII85Decode + /RunLengthDecode).
+ * - For photo/halftone modes (CLUSTERED_HALFTONE / FLOYD_STEINBERG), streams native 8-bit
+ *   /DeviceGray pixels so the laser printer (e.g. HP M202n PostScript 3) applies its own
+ *   hardware 1200-dpi-class halftone screen.
+ * - For THRESHOLD mode, streams crisp 1-bit monochrome for ultra-sharp text/line-art.
  */
 class PostScriptJobEncoder(
     private val out: OutputStream,
@@ -332,9 +466,17 @@ class PostScriptJobEncoder(
     private val wrapPjl: Boolean,
 ) {
     val geometry: PageGeometry = PageGeometry.forPaper(paper, dpi)
+    private val use8BitGray: Boolean = ditherMode != DitherMode.THRESHOLD
     // In PostScript 1-bit grayscale image, 0 = black, 1 = white
-    private val halftoner = StreamingHalftoner(geometry.printableWidth, ditherMode, blackIsOne = false)
-    private val packBuf = ByteArrayOutputStream(geometry.printableWidth / 4 + 64)
+    private val halftoner = StreamingHalftoner(
+        width = geometry.printableWidth,
+        mode = DitherMode.THRESHOLD,
+        dpi = dpi,
+        blackIsOne = false,
+    )
+    private val pixelBuf = IntArray(geometry.printableWidth)
+    private val grayRow = ByteArray(geometry.printableWidth)
+    private val packBuf = ByteArrayOutputStream(geometry.printableWidth + 64)
     private var pageIndex = 0
 
     // ASCII85 streaming accumulator
@@ -375,22 +517,53 @@ class PostScriptJobEncoder(
         val yPt = (geometry.topOffset * 72.0) / dpi
         val w = geometry.printableWidth
         val h = geometry.printableHeight
+        val bpc = if (use8BitGray) 8 else 1
 
         writeAscii("%%Page: $pageIndex $pageIndex\n")
         writeAscii("gsave\n")
+        writeAscii("/DeviceGray setcolorspace\n")
         writeAscii(String.format(Locale.US, "%.2f %.2f translate\n", xPt, yPt))
         writeAscii(String.format(Locale.US, "%.2f %.2f scale\n", wPt, hPt))
-        writeAscii("$w $h 1 [$w 0 0 -$h 0 $h]\n")
-        writeAscii("currentfile /ASCII85Decode filter /RunLengthDecode filter\n")
-        writeAscii("image\n")
+        writeAscii("<<\n")
+        writeAscii("  /ImageType 1\n")
+        writeAscii("  /Width $w\n")
+        writeAscii("  /Height $h\n")
+        writeAscii("  /BitsPerComponent $bpc\n")
+        writeAscii("  /Decode [0 1]\n")
+        writeAscii("  /ImageMatrix [$w 0 0 -$h 0 $h]\n")
+        writeAscii("  /DataSource currentfile /ASCII85Decode filter /RunLengthDecode filter\n")
+        writeAscii(">> image\n")
     }
 
     fun writeStrip(strip: Bitmap) {
-        halftoner.processStrip(strip) { row, len ->
-            PackBits.encodeTiff(row, len, packBuf)
-            val bytes = packBuf.toByteArray()
-            for (b in bytes) {
-                feedAscii85(b.toInt() and 0xFF)
+        if (use8BitGray) {
+            val h = strip.height
+            val w = min(geometry.printableWidth, strip.width)
+            for (y in 0 until h) {
+                strip.getPixels(pixelBuf, 0, w, 0, y, w, 1)
+                for (x in 0 until w) {
+                    val px = pixelBuf[x]
+                    val r = (px ushr 16) and 0xFF
+                    val g = (px ushr 8) and 0xFF
+                    val b = px and 0xFF
+                    grayRow[x] = ((77 * r + 150 * g + 29 * b) ushr 8).toByte()
+                }
+                if (w < geometry.printableWidth) {
+                    grayRow.fill(0xFF.toByte(), w, geometry.printableWidth)
+                }
+                PackBits.encodeTiff(grayRow, geometry.printableWidth, packBuf)
+                val bytes = packBuf.toByteArray()
+                for (b in bytes) {
+                    feedAscii85(b.toInt() and 0xFF)
+                }
+            }
+        } else {
+            halftoner.processStrip(strip) { row, len ->
+                PackBits.encodeTiff(row, len, packBuf)
+                val bytes = packBuf.toByteArray()
+                for (b in bytes) {
+                    feedAscii85(b.toInt() and 0xFF)
+                }
             }
         }
     }

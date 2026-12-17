@@ -278,14 +278,15 @@ private fun MainScreen(
         }
         loadingLastDoc = true
         val paper = defaultPrinter?.defaultPaper ?: com.lanprint.manager.data.PaperSize.A4
-        val dither = defaultPrinter?.ditherMode ?: com.lanprint.manager.data.DitherMode.FLOYD_STEINBERG
-        lastDocPageCount = PrintEngine.getPageCount(context, doc, paper, landscape = false).coerceAtLeast(1)
+        val dither = defaultPrinter?.ditherMode ?: com.lanprint.manager.data.DitherMode.CLUSTERED_HALFTONE
+        val autoLandscape = PrintEngine.suggestLandscape(context, doc)
+        lastDocPageCount = PrintEngine.getPageCount(context, doc, paper, landscape = autoLandscape).coerceAtLeast(1)
         val oldThumb = lastDocThumb
         lastDocThumb = PrintEngine.renderPreview(
             context = context,
             source = doc,
             pageIndex = 0,
-            options = PrintOptions(paperSize = paper, ditherMode = dither),
+            options = PrintOptions(paperSize = paper, landscape = autoLandscape, ditherMode = dither),
             driver = defaultPrinter?.driver ?: com.lanprint.manager.data.DriverMode.PCL5E_RASTER,
             previewMode = PreviewMode.LASER_MONO,
             showMargins = false,

@@ -30,7 +30,7 @@ enum class DriverMode(
         "pcl5e",
         "通用 PCL 5e/5c 光栅（推荐）",
         "通用 PCL5",
-        "逐页渲染为 1-bit 黑白光栅 + PackBits 压缩，兼容 HP M202n 及绝大多数激光机",
+        "45° 激光聚簇网屏 / 蛇形半色调 + PackBits 压缩，兼容 HP M202n 及绝大多数激光机",
     ),
     PDF_DIRECT(
         "pdf",
@@ -40,9 +40,9 @@ enum class DriverMode(
     ),
     POSTSCRIPT_L2(
         "ps2",
-        "通用 PostScript Level 2",
+        "通用 PostScript 8-bit 灰度",
         "PostScript",
-        "将页面编码为 PostScript 灰度位图，适合支持 PS 仿真的激光机",
+        "发送 8-bit 灰度图像由打印机硬件原生挂网（HP M202n 等支持 PS 机型画质细腻）",
     ),
     PWG_RASTER(
         "pwg",
@@ -96,14 +96,19 @@ enum class PaperSize(
     }
 }
 
-enum class DitherMode(val id: String, val label: String) {
-    FLOYD_STEINBERG("fs", "抖动半色调（图文均衡）"),
-    THRESHOLD("th", "高对比黑白（纯文字锐利）"),
+enum class DitherMode(
+    val id: String,
+    val label: String,
+    val shortLabel: String,
+) {
+    CLUSTERED_HALFTONE("cluster", "激光聚簇网屏（推荐·均匀无条纹）", "激光网屏"),
+    FLOYD_STEINBERG("fs", "蛇形误差扩散（细腻照片）", "蛇形扩散"),
+    THRESHOLD("th", "高对比黑白（纯文字/扫描件）", "锐利黑白"),
     ;
 
     companion object {
         fun fromId(id: String?): DitherMode =
-            entries.firstOrNull { it.id == id } ?: FLOYD_STEINBERG
+            entries.firstOrNull { it.id == id } ?: CLUSTERED_HALFTONE
     }
 }
 
@@ -130,7 +135,7 @@ data class PrinterConfig(
     val lpdQueue: String = "lp",
     val dpi: Int = 300,
     val defaultPaper: PaperSize = PaperSize.A4,
-    val ditherMode: DitherMode = DitherMode.FLOYD_STEINBERG,
+    val ditherMode: DitherMode = DitherMode.CLUSTERED_HALFTONE,
     val isDefault: Boolean = false,
 ) {
     fun endpointSummary(): String = when (protocol) {
@@ -154,7 +159,7 @@ data class PrintOptions(
     val copies: Int = 1,
     val landscape: Boolean = false,
     val dpi: Int = 300,
-    val ditherMode: DitherMode = DitherMode.FLOYD_STEINBERG,
+    val ditherMode: DitherMode = DitherMode.CLUSTERED_HALFTONE,
     val duplex: DuplexMode = DuplexMode.NONE,
     val pageRange: String = "",
     val fitToMargin: Boolean = true,

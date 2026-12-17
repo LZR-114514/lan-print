@@ -74,7 +74,7 @@ fun PrinterEditDialog(
     var lpdQueue by remember { mutableStateOf(initial?.lpdQueue ?: "lp") }
     var dpi by remember { mutableStateOf(initial?.dpi ?: 300) }
     var defaultPaper by remember { mutableStateOf(initial?.defaultPaper ?: PaperSize.A4) }
-    var ditherMode by remember { mutableStateOf(initial?.ditherMode ?: DitherMode.FLOYD_STEINBERG) }
+    var ditherMode by remember { mutableStateOf(initial?.ditherMode ?: DitherMode.CLUSTERED_HALFTONE) }
     var isDefault by remember { mutableStateOf(initial?.isDefault ?: (initial == null)) }
 
     var probing by remember { mutableStateOf(false) }
@@ -292,12 +292,17 @@ fun PrinterEditDialog(
                     )
                 }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     DitherMode.entries.forEach { m ->
                         FilterChip(
                             selected = ditherMode == m,
                             onClick = { haptics.tick(); ditherMode = m },
-                            label = { Text(if (m == DitherMode.FLOYD_STEINBERG) "抖动半色调" else "高对比黑白", fontSize = 12.sp) },
+                            label = { Text(m.shortLabel, fontSize = 12.sp) },
                         )
                     }
                 }

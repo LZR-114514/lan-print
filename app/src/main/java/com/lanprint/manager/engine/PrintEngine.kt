@@ -80,9 +80,47 @@ object PrintEngine {
                 } ?: 0
             }
             is PrintSource.Images -> source.uris.size
-            is PrintSource.PlainText -> paginateText(source.text, paperSize, 150, landscape).size.coerceAtLeast(1)
+            is PrintSource.PlainText -> paginateText(source.text, paperSize, landscape).size.coerceAtLeast(1)
             is PrintSource.TestPage -> 1
         }
+    }
+
+    /**
+     * Detects whether the first page/image of [source] is naturally landscape so the UI can
+     * initialize the paper orientation toggle to match, keeping preview and physical print 100% synced.
+     */
+    suspend fun suggestLandscape(context: Context, source: PrintSource): Boolean = withContext(Dispatchers.IO) {
+        runCatching {
+            when (source) {
+                is PrintSource.PdfFile -> {
+                    ParcelFileDescriptor.open(source.file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                        PdfRenderer(pfd).use { r ->
+                            if (r.pageCount <= 0) false else r.openPage(0).use { it.width > it.height * 1.05f }
+                        }
+                    }
+                }
+                is PrintSource.PdfUri -> {
+                    context.contentResolver.openFileDescriptor(source.uri, "r")?.use { pfd ->
+                        PdfRenderer(pfd).use { r ->
+                            if (r.pageCount <= 0) false else r.openPage(0).use { it.width > it.height * 1.05f }
+                        }
+                    } ?: false
+                }
+                is PrintSource.Images -> {
+                    val uri = source.uris.firstOrNull() ?: return@runCatching false
+                    val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+                    val rawW = opts.outWidth
+                    val rawH = opts.outHeight
+                    if (rawW <= 0 || rawH <= 0) return@runCatching false
+                    val rotated90 = readExifRotationDegrees(context, uri).let { it == 90f || it == 270f }
+                    val w = if (rotated90) rawH else rawW
+                    val h = if (rotated90) rawW else rawH
+                    w > h * 1.05f
+                }
+                is PrintSource.PlainText, is PrintSource.TestPage -> false
+            }
+        }.getOrDefault(false)
     }
 
     suspend fun renderPreview(
@@ -102,12 +140,17 @@ object PrintEngine {
         val previewDpi = ((w.toFloat() / paperWidthMm) * 25.4f).roundToInt().coerceIn(72, 180)
 
         val geo = PageGeometry.forPaper(options.paperSize, 300)
-        val padX = if (options.landscape) {
+        val hasMargins = driver != DriverMode.PWG_RASTER
+        val padX = if (!hasMargins) {
+            0
+        } else if (options.landscape) {
             (w * (geo.topOffset.toFloat() / geo.physicalHeight)).roundToInt()
         } else {
             (w * (geo.leftOffset.toFloat() / geo.physicalWidth)).roundToInt()
         }
-        val padY = if (options.landscape) {
+        val padY = if (!hasMargins) {
+            0
+        } else if (options.landscape) {
             (h * (geo.leftOffset.toFloat() / geo.physicalWidth)).roundToInt()
         } else {
             (h * (geo.topOffset.toFloat() / geo.physicalHeight)).roundToInt()
@@ -159,11 +202,11 @@ object PrintEngine {
                     }
                 }
                 is PrintSource.PlainText -> {
-                    val pages = paginateText(source.text, options.paperSize, previewDpi, options.landscape)
+                    val pages = paginateText(source.text, options.paperSize, options.landscape)
                     val idx = pageIndex.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
                     canvas.save()
                     canvas.translate(padX.toFloat(), padY.toFloat())
-                    drawTextPage(canvas, pages[idx], innerW, innerH, previewDpi, idx + 1, pages.size)
+                    drawTextPage(canvas, pages[idx], innerW, innerH, options.paperSize, options.landscape, idx + 1, pages.size)
                     canvas.restore()
                 }
                 is PrintSource.TestPage -> {
@@ -175,10 +218,10 @@ object PrintEngine {
             }
 
             if (previewMode == PreviewMode.LASER_MONO) {
-                applyLaserPreviewEffect(bmp, options.ditherMode, driver)
+                applyLaserPreviewEffect(bmp, options.ditherMode, driver, options.dpi)
             }
 
-            if (showMargins) {
+            if (showMargins && hasMargins) {
                 val guidePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     color = Color.argb(145, 100, 116, 139)
                     style = Paint.Style.STROKE
@@ -202,35 +245,90 @@ object PrintEngine {
 
     /**
      * Simulates actual monochrome laser output in-place using the same halftoner/grayscale logic
-     * sent to HP LaserJet Pro M202n so users can inspect dithering vs crisp B&W before printing.
+     * sent to HP LaserJet Pro M202n so users can inspect exact orientation, framing, contrast,
+     * and screening before printing.
      */
-    private fun applyLaserPreviewEffect(bmp: Bitmap, ditherMode: DitherMode, driver: DriverMode) {
+    private fun applyLaserPreviewEffect(
+        bmp: Bitmap,
+        ditherMode: DitherMode,
+        driver: DriverMode,
+        targetDpi: Int,
+    ) {
         val w = bmp.width
         val h = bmp.height
         val rowPixels = IntArray(w)
-        if (driver == DriverMode.PWG_RASTER) {
+        val isHardwareGrayscale = driver == DriverMode.PWG_RASTER ||
+            driver == DriverMode.PDF_DIRECT ||
+            (driver == DriverMode.POSTSCRIPT_L2 && ditherMode != DitherMode.THRESHOLD)
+
+        if (isHardwareGrayscale) {
+            // Simulate hardware 45-deg fine laser screening on smooth grayscale
+            val screen = LaserHalftoneTables.clusteredScreen8
+            val lut = LaserHalftoneTables.grayscaleGammaLut
             for (y in 0 until h) {
                 bmp.getPixels(rowPixels, 0, w, 0, y, w, 1)
+                val rowOff = (y and 7) shl 3
                 for (x in 0 until w) {
                     val px = rowPixels[x]
                     val r = (px ushr 16) and 0xFF
                     val g = (px ushr 8) and 0xFF
                     val b = px and 0xFF
-                    val lum = (77 * r + 150 * g + 29 * b) ushr 8
-                    rowPixels[x] = (0xFF shl 24) or (lum shl 16) or (lum shl 8) or lum
+                    val baseLum = lut[(77 * r + 150 * g + 29 * b) ushr 8]
+                    // Blend subtle 45-degree halftone micro-texture (15%) so preview stays clear on mobile displays
+                    val dot = if (baseLum < screen[rowOff + (x and 7)]) 24 else 255
+                    val outLum = ((baseLum * 85 + dot * 15) / 100).coerceIn(22, 255)
+                    rowPixels[x] = (0xFF shl 24) or (outLum shl 16) or (outLum shl 8) or outLum
                 }
                 bmp.setPixels(rowPixels, 0, w, 0, y, w, 1)
             }
             return
         }
 
-        val tonerBlack = Color.rgb(22, 24, 28)
-        val halftoner = StreamingHalftoner(w, ditherMode, blackIsOne = true)
+        if (ditherMode == DitherMode.THRESHOLD) {
+            val tonerBlack = Color.rgb(22, 24, 28)
+            val halftoner = StreamingHalftoner(w, DitherMode.THRESHOLD, dpi = targetDpi, blackIsOne = true)
+            var y = 0
+            halftoner.processStrip(bmp) { rowData, _ ->
+                for (x in 0 until w) {
+                    val isBlack = (rowData[x ushr 3].toInt() and (0x80 ushr (x and 7))) != 0
+                    rowPixels[x] = if (isBlack) tonerBlack else Color.WHITE
+                }
+                bmp.setPixels(rowPixels, 0, w, 0, y, w, 1)
+                y++
+            }
+            return
+        }
+
+        // For 1-bit PCL5 halftones, render using the exact same StreamingHalftoner algorithm
+        // and gently blend with the dot-gain-compensated luminance to avoid mobile downscale moire
+        // while keeping visible halftone dots and accurate print brightness.
+        val lut = if (ditherMode == DitherMode.CLUSTERED_HALFTONE) {
+            LaserHalftoneTables.clusteredGammaLut
+        } else {
+            LaserHalftoneTables.dispersedGammaLut
+        }
+        val origRow = IntArray(w)
+        val tonerBlack = 24
+        val halftoner = StreamingHalftoner(w, ditherMode, dpi = 300, blackIsOne = true)
         var y = 0
         halftoner.processStrip(bmp) { rowData, _ ->
+            bmp.getPixels(origRow, 0, w, 0, y, w, 1)
             for (x in 0 until w) {
                 val isBlack = (rowData[x ushr 3].toInt() and (0x80 ushr (x and 7))) != 0
-                rowPixels[x] = if (isBlack) tonerBlack else Color.WHITE
+                val dotLum = if (isBlack) tonerBlack else 255
+                val px = origRow[x]
+                val r = (px ushr 16) and 0xFF
+                val g = (px ushr 8) and 0xFF
+                val b = px and 0xFF
+                val rawLum = (77 * r + 150 * g + 29 * b) ushr 8
+                val compLum = lut[rawLum]
+                // Keep pure white clean and crisp black solid; show true halftone dot texture in midtones
+                val v = when {
+                    rawLum >= 250 -> 255
+                    rawLum <= 8 -> tonerBlack
+                    else -> ((dotLum * 72 + compLum * 28) / 100).coerceIn(tonerBlack, 255)
+                }
+                rowPixels[x] = (0xFF shl 24) or (v shl 16) or (v shl 8) or v
             }
             bmp.setPixels(rowPixels, 0, w, 0, y, w, 1)
             y++
@@ -638,7 +736,7 @@ object PrintEngine {
                 }
 
                 is PrintSource.PlainText -> {
-                    val textPages = paginateText(source.text, options.paperSize, dpi, options.landscape)
+                    val textPages = paginateText(source.text, options.paperSize, options.landscape)
                     for (copy in 0 until repeatLoops) {
                         for (idx in pageIndices) {
                             coroutineContext.ensureActive()
@@ -650,10 +748,10 @@ object PrintEngine {
                                     canvas.save()
                                     canvas.translate(targetW.toFloat(), 0f)
                                     canvas.rotate(90f)
-                                    drawTextPage(canvas, pText, targetH, targetW, dpi, idx + 1, textPages.size)
+                                    drawTextPage(canvas, pText, targetH, targetW, options.paperSize, true, idx + 1, textPages.size)
                                     canvas.restore()
                                 } else {
-                                    drawTextPage(canvas, pText, targetW, targetH, dpi, idx + 1, textPages.size)
+                                    drawTextPage(canvas, pText, targetW, targetH, options.paperSize, false, idx + 1, textPages.size)
                                 }
                             }
                             onPageEnd()
@@ -667,7 +765,15 @@ object PrintEngine {
                         passCounter++
                         onPageStart(passCounter, totalPasses)
                         streamCanvasPageInStrips(targetW, targetH, stripBmp, stripCanvas, onStrip) { canvas ->
-                            drawTestPage(canvas, source.printer, options, targetW, targetH, dpi)
+                            if (options.landscape) {
+                                canvas.save()
+                                canvas.translate(targetW.toFloat(), 0f)
+                                canvas.rotate(90f)
+                                drawTestPage(canvas, source.printer, options, targetH, targetW, dpi)
+                                canvas.restore()
+                            } else {
+                                drawTestPage(canvas, source.printer, options, targetW, targetH, dpi)
+                            }
                         }
                         onPageEnd()
                     }
@@ -688,9 +794,8 @@ object PrintEngine {
     ) {
         val pageW = page.width.toFloat()
         val pageH = page.height.toFloat()
-        // Auto-rotate landscape PDF pages onto portrait paper so nothing gets tiny or clipped
-        val autoRotate = options.landscape || (pageW > pageH * 1.05f && targetH > targetW)
-        val baseMatrix = computeFitMatrix(pageW, pageH, targetW.toFloat(), targetH.toFloat(), autoRotate)
+        // Strictly honor options.landscape so physical output matches preview 1:1
+        val baseMatrix = computeFitMatrix(pageW, pageH, targetW.toFloat(), targetH.toFloat(), options.landscape)
 
         var y = 0
         while (y < targetH) {
@@ -754,31 +859,53 @@ object PrintEngine {
         val doc = PdfDocument()
         val wPt = options.paperSize.widthPt()
         val hPt = options.paperSize.heightPt()
+        val geoPt = PageGeometry.forPaper(options.paperSize, 72)
+        val innerWPt = geoPt.printableWidth
+        val innerHPt = geoPt.printableHeight
         try {
             val renderScale = (dpi.coerceAtMost(300) / 72f)
-            val bmpW = (wPt * renderScale).roundToInt()
-            val bmpH = (hPt * renderScale).roundToInt()
+            val bmpW = (innerWPt * renderScale).roundToInt()
+            val bmpH = (innerHPt * renderScale).roundToInt()
             for ((outIdx, srcIdx) in pageIndices.withIndex()) {
                 val pageInfo = PdfDocument.PageInfo.Builder(wPt, hPt, outIdx + 1).create()
                 val page = doc.startPage(pageInfo)
                 val canvas = page.canvas
                 canvas.drawColor(Color.WHITE)
+                canvas.save()
+                canvas.translate(geoPt.leftOffset.toFloat(), geoPt.topOffset.toFloat())
                 when (source) {
                     is PrintSource.Images -> {
                         decodeSampledBitmap(context, source.uris[srcIdx], max(bmpW, bmpH))?.let { img ->
                             try {
-                                drawBitmapCentered(canvas, img, wPt, hPt, options.landscape)
+                                drawBitmapCentered(canvas, img, innerWPt, innerHPt, options.landscape)
                             } finally {
                                 img.recycle()
                             }
                         }
                     }
                     is PrintSource.PlainText -> {
-                        val pages = paginateText(source.text, options.paperSize, 72, options.landscape)
-                        drawTextPage(canvas, pages[srcIdx.coerceIn(0, pages.lastIndex)], wPt, hPt, 72, srcIdx + 1, pages.size)
+                        val pages = paginateText(source.text, options.paperSize, options.landscape)
+                        val pText = pages[srcIdx.coerceIn(0, pages.lastIndex)]
+                        if (options.landscape) {
+                            canvas.save()
+                            canvas.translate(innerWPt.toFloat(), 0f)
+                            canvas.rotate(90f)
+                            drawTextPage(canvas, pText, innerHPt, innerWPt, options.paperSize, true, srcIdx + 1, pages.size)
+                            canvas.restore()
+                        } else {
+                            drawTextPage(canvas, pText, innerWPt, innerHPt, options.paperSize, false, srcIdx + 1, pages.size)
+                        }
                     }
                     is PrintSource.TestPage -> {
-                        drawTestPage(canvas, source.printer, options, wPt, hPt, 72)
+                        if (options.landscape) {
+                            canvas.save()
+                            canvas.translate(innerWPt.toFloat(), 0f)
+                            canvas.rotate(90f)
+                            drawTestPage(canvas, source.printer, options, innerHPt, innerWPt, 72)
+                            canvas.restore()
+                        } else {
+                            drawTestPage(canvas, source.printer, options, innerWPt, innerHPt, 72)
+                        }
                     }
                     is PrintSource.PdfFile, is PrintSource.PdfUri -> {
                         val pfd = when (source) {
@@ -792,10 +919,9 @@ object PrintEngine {
                                     val tmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
                                     try {
                                         tmp.eraseColor(Color.WHITE)
-                                        val autoRot = options.landscape || (p.width > p.height * 1.05f)
-                                        val m = computeFitMatrix(p.width.toFloat(), p.height.toFloat(), bmpW.toFloat(), bmpH.toFloat(), autoRot)
+                                        val m = computeFitMatrix(p.width.toFloat(), p.height.toFloat(), bmpW.toFloat(), bmpH.toFloat(), options.landscape)
                                         p.render(tmp, null, m, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
-                                        canvas.drawBitmap(tmp, null, RectF(0f, 0f, wPt.toFloat(), hPt.toFloat()), Paint(Paint.FILTER_BITMAP_FLAG))
+                                        canvas.drawBitmap(tmp, null, RectF(0f, 0f, innerWPt.toFloat(), innerHPt.toFloat()), Paint(Paint.FILTER_BITMAP_FLAG))
                                     } finally {
                                         tmp.recycle()
                                     }
@@ -804,6 +930,7 @@ object PrintEngine {
                         }
                     }
                 }
+                canvas.restore()
                 doc.finishPage(page)
             }
             FileOutputStream(outFile).use { doc.writeTo(it) }
@@ -847,17 +974,31 @@ object PrintEngine {
         targetH: Int,
         rotateForLandscape: Boolean,
     ) {
-        val autoRotate = rotateForLandscape || (bitmap.width > bitmap.height * 1.15f && targetH > targetW)
+        // Strictly honor rotateForLandscape so preview and actual print share identical framing
         val matrix = computeFitMatrix(
             bitmap.width.toFloat(),
             bitmap.height.toFloat(),
             targetW.toFloat(),
             targetH.toFloat(),
-            autoRotate,
+            rotateForLandscape,
         )
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
         canvas.drawBitmap(bitmap, matrix, paint)
     }
+
+    private fun readExifRotationDegrees(context: Context, uri: Uri): Float = runCatching {
+        context.contentResolver.openInputStream(uri)?.use { inp ->
+            when (android.media.ExifInterface(inp).getAttributeInt(
+                android.media.ExifInterface.TAG_ORIENTATION,
+                android.media.ExifInterface.ORIENTATION_NORMAL,
+            )) {
+                android.media.ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+                android.media.ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+                android.media.ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+                else -> 0f
+            }
+        } ?: 0f
+    }.getOrDefault(0f)
 
     private fun decodeSampledBitmap(context: Context, uri: Uri, maxDim: Int): Bitmap? {
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -876,19 +1017,7 @@ object PrintEngine {
             BitmapFactory.decodeStream(it, null, decodeOpts)
         } ?: return null
 
-        val degrees = runCatching {
-            context.contentResolver.openInputStream(uri)?.use { inp ->
-                when (android.media.ExifInterface(inp).getAttributeInt(
-                    android.media.ExifInterface.TAG_ORIENTATION,
-                    android.media.ExifInterface.ORIENTATION_NORMAL,
-                )) {
-                    android.media.ExifInterface.ORIENTATION_ROTATE_90 -> 90f
-                    android.media.ExifInterface.ORIENTATION_ROTATE_180 -> 180f
-                    android.media.ExifInterface.ORIENTATION_ROTATE_270 -> 270f
-                    else -> 0f
-                }
-            } ?: 0f
-        }.getOrDefault(0f)
+        val degrees = readExifRotationDegrees(context, uri)
 
         if (degrees == 0f) return decoded
         val matrix = Matrix().apply { postRotate(degrees) }
@@ -897,15 +1026,17 @@ object PrintEngine {
         return rotated
     }
 
-    private fun paginateText(text: String, paper: PaperSize, dpi: Int, landscape: Boolean = false): List<String> {
-        val marginPx = (dpi * 0.65f).roundToInt()
-        val pageW = if (landscape) paper.heightDots(dpi) else paper.widthDots(dpi)
-        val pageH = if (landscape) paper.widthDots(dpi) else paper.heightDots(dpi)
-        val contentW = (pageW - marginPx * 2).coerceAtLeast(120)
-        val contentH = (pageH - marginPx * 2 - (dpi * 0.35f).roundToInt()).coerceAtLeast(160)
+    private fun paginateText(text: String, paper: PaperSize, landscape: Boolean = false): List<String> {
+        val refDpi = 300
+        val geo = PageGeometry.forPaper(paper, refDpi)
+        val refW = if (landscape) geo.printableHeight else geo.printableWidth
+        val refH = if (landscape) geo.printableWidth else geo.printableHeight
+        val marginPx = (refDpi * 0.42f).roundToInt()
+        val contentW = (refW - marginPx * 2).coerceAtLeast(160)
+        val contentH = (refH - marginPx * 2 - (refDpi * 0.30f).roundToInt()).coerceAtLeast(200)
         val tp = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.BLACK
-            textSize = (dpi * 11f) / 72f
+            textSize = (refDpi * 11f) / 72f
         }
         val fullLayout = StaticLayout.Builder.obtain(text, 0, text.length, tp, contentW)
             .setAlignment(Layout.Alignment.ALIGN_NORMAL)
@@ -936,20 +1067,31 @@ object PrintEngine {
         pageText: String,
         targetW: Int,
         targetH: Int,
-        dpi: Int,
+        paper: PaperSize,
+        landscape: Boolean,
         pageNum: Int,
         totalPages: Int,
     ) {
-        val margin = (dpi * 0.55f)
-        val contentW = (targetW - margin * 2).roundToInt().coerceAtLeast(64)
+        val refDpi = 300
+        val geo = PageGeometry.forPaper(paper, refDpi)
+        val refW = (if (landscape) geo.printableHeight else geo.printableWidth).toFloat()
+        val refH = (if (landscape) geo.printableWidth else geo.printableHeight).toFloat()
+        val scaleX = targetW / refW
+        val scaleY = targetH / refH
+        val margin = refDpi * 0.42f
+        val contentW = (refW - margin * 2).roundToInt().coerceAtLeast(160)
+
         val tp = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.BLACK
-            textSize = (dpi * 11f) / 72f
+            textSize = (refDpi * 11f) / 72f
         }
         val layout = StaticLayout.Builder.obtain(pageText, 0, pageText.length, tp, contentW)
             .setAlignment(Layout.Alignment.ALIGN_NORMAL)
             .setLineSpacing(0f, 1.32f)
             .build()
+
+        canvas.save()
+        canvas.scale(scaleX, scaleY)
         canvas.save()
         canvas.translate(margin, margin)
         layout.draw(canvas)
@@ -957,10 +1099,11 @@ object PrintEngine {
 
         val footerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.DKGRAY
-            textSize = (dpi * 8.5f) / 72f
+            textSize = (refDpi * 8.5f) / 72f
             textAlign = Paint.Align.CENTER
         }
-        canvas.drawText("第 $pageNum / $totalPages 页", targetW / 2f, targetH - margin * 0.45f, footerPaint)
+        canvas.drawText("第 $pageNum / $totalPages 页", refW / 2f, refH - margin * 0.45f, footerPaint)
+        canvas.restore()
     }
 
     private fun drawTestPage(
